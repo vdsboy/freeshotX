@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "FreeShot",
-    platforms: [.macOS(.v15)],
+    platforms: [.macOS(.v14)],
     products: [
         .executable(name: "FreeShot", targets: ["FreeShot"]),
         .library(name: "FreeShotCore", targets: ["FreeShotCore"]),

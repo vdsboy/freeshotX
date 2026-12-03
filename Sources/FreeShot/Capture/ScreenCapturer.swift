@@ -136,15 +136,20 @@ enum ScreenCapturer {
         }
         let filter = SCContentFilter(desktopIndependentWindow: scWindow)
         let scale = CGFloat(filter.pointPixelScale)
-        let image: CGImage?
+        var image: CGImage?
+        // SCScreenshotConfiguration exists only in the macOS 26 SDK (Swift 6.2 toolchains);
+        // older toolchains build the legacy path alone.
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             let config = SCScreenshotConfiguration()
             config.ignoreShadows = !shadow
             config.showsCursor = false
             let out = try await SCScreenshotManager.captureScreenshot(contentFilter: filter, configuration: config)
             image = out.sdrImage
-        } else {
-            // macOS 15: the legacy API squeezes a shadow into the frame size, so no shadow here.
+        }
+        #endif
+        if image == nil {
+            // macOS 14/15: the legacy API squeezes a shadow into the frame size, so no shadow here.
             let config = SCStreamConfiguration()
             config.ignoreShadowsSingleWindow = true
             config.showsCursor = false

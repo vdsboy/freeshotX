@@ -56,6 +56,9 @@ final class AreaOverlaySession {
     private var hovered: PickableWindow?
     private var cursor: CGPoint = NSEvent.mouseLocation
     private var finished = false
+    /// Follows the mouse while another app still has focus. On macOS 14 activation can lag,
+    /// and until it lands the overlay gets no mouse-moved events, so the loupe would freeze.
+    private var mouseMonitor: Any?
 
     init(snapshots: [DisplaySnapshot], purpose: OverlayPurpose, mode: OverlayMode, showHUD: Bool) {
         self.snapshots = snapshots
@@ -92,12 +95,18 @@ final class AreaOverlaySession {
             windows[keyIndex].makeFirstResponder(views[keyIndex])
         }
         hud?.show()
+        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
+            guard let self, !self.finished else { return }
+            self.mouseMoved(to: NSEvent.mouseLocation)
+        }
         mouseMoved(to: NSEvent.mouseLocation)
     }
 
     func close() {
         guard !finished else { return }
         finished = true
+        if let m = mouseMonitor { NSEvent.removeMonitor(m) }
+        mouseMonitor = nil
         hud?.close()
         hud = nil
         for w in windows { w.orderOut(nil); w.close() }

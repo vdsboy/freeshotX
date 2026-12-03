@@ -4,7 +4,8 @@ import CoreMedia
 import FreeShotCore
 import ScreenCaptureKit
 
-/// Screen recording with SCStream + SCRecordingOutput to an H.264 MP4, no audio, cursor shown.
+/// Screen recording with SCStream + AVAssetWriter to an H.264 MP4, no audio, cursor shown.
+/// (AVAssetWriter rather than SCRecordingOutput, so it runs on macOS 14.)
 /// Posts .freeShotRecordingStateChanged on start and stop; MenuBarController turns its icon red.
 /// When the file is done it goes to the pipeline as CaptureResult(kind: .recording(url)).
 final class ScreenRecorder: NSObject, RecorderModule {
@@ -12,12 +13,11 @@ final class ScreenRecorder: NSObject, RecorderModule {
 
     private var phase: Phase = .idle
     private var stopRequested = false
-    /// True once SCRecordingOutput has taken its first frame. Stopping before that
+    /// True once the writer has taken its first frame. Stopping before that
     /// leaves no file, so a stop waits for it.
     private var outputStarted = false
     private var stream: SCStream?
-    private var recordingOutput: SCRecordingOutput?
-    private let sink = NullStreamOutput()
+    private var writer: VideoFileWriter?
     private let sampleQueue = DispatchQueue(label: "ie.mawla.freeshot.recorder.samples")
     private var outputURL: URL?
     private var started: Date = Date()
@@ -94,16 +94,25 @@ final class ScreenRecorder: NSObject, RecorderModule {
             let url = FilenameGenerator().uniqueURL(in: settings.saveFolder, kind: .recording, date: date)
             try FileManager.default.createDirectory(at: settings.saveFolder, withIntermediateDirectories: true)
 
-            let outConfig = SCRecordingOutputConfiguration()
-            outConfig.outputURL = url
-            outConfig.outputFileType = .mp4
-            outConfig.videoCodecType = .h264
-            let output = SCRecordingOutput(configuration: outConfig, delegate: self)
+            let output = try VideoFileWriter(url: url, width: geo.pixelWidth, height: geo.pixelHeight,
+                                             queue: sampleQueue)
+            output.onFirstFrame = { [weak self] in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.outputStarted = true
+                    if self.stopRequested && self.phase == .recording { self.finish() }
+                }
+            }
+            output.onError = { [weak self] error in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.log("writer error: \(error)")
+                    if self.phase == .recording { self.finish() }
+                }
+            }
 
             let stream = SCStream(filter: filter, configuration: config, delegate: self)
-            // A screen output keeps ScreenCaptureKit from logging a dropped frame for each sample.
-            try stream.addStreamOutput(sink, type: .screen, sampleHandlerQueue: sampleQueue)
-            try stream.addRecordingOutput(output)
+            try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: sampleQueue)
             if stopRequested {
                 // Stopped before capture began: cancel quietly, no file.
                 phase = .idle
@@ -114,7 +123,7 @@ final class ScreenRecorder: NSObject, RecorderModule {
             try await stream.startCapture()
 
             self.stream = stream
-            self.recordingOutput = output
+            self.writer = output
             self.outputURL = url
             self.started = date
             phase = .recording
@@ -122,7 +131,7 @@ final class ScreenRecorder: NSObject, RecorderModule {
             if stopRequested && outputStarted { finish() }
         } catch {
             stream = nil
-            recordingOutput = nil
+            writer = nil
             phase = .idle
             notify()
             fail("\(error.localizedDescription)")
@@ -140,9 +149,11 @@ final class ScreenRecorder: NSObject, RecorderModule {
             } catch {
                 log("stopCapture: \(error)")
             }
-            // SCRecordingOutput finalises the file when the stream stops; the delegate
-            // call below hands it on. Fall back after a short wait if it never comes.
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            // The writer finalises the file once the stream has stopped.
+            guard let writer = self.writer else { self.complete(); return }
+            writer.finish { DispatchQueue.main.async { self.complete() } }
+            // Fall back after a while if the writer never calls back.
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
             guard self.phase == .stopping else { return }
             self.log("no finish callback; handing the file on anyway")
             self.complete()
@@ -154,9 +165,9 @@ final class ScreenRecorder: NSObject, RecorderModule {
         guard phase == .stopping || phase == .recording else { return }
         let url = outputURL
         let geo = geometry
-        if let stream, let recordingOutput { try? stream.removeRecordingOutput(recordingOutput) }
+        if let stream, let writer { try? stream.removeStreamOutput(writer, type: .screen) }
         stream = nil
-        recordingOutput = nil
+        writer = nil
         outputURL = nil
         phase = .idle
         notify()
@@ -191,26 +202,6 @@ final class ScreenRecorder: NSObject, RecorderModule {
     }
 }
 
-extension ScreenRecorder: SCRecordingOutputDelegate {
-    func recordingOutputDidStartRecording(_ recordingOutput: SCRecordingOutput) {
-        DispatchQueue.main.async {
-            self.outputStarted = true
-            if self.stopRequested && self.phase == .recording { self.finish() }
-        }
-    }
-
-    func recordingOutput(_ recordingOutput: SCRecordingOutput, didFailWithError error: any Error) {
-        DispatchQueue.main.async {
-            self.log("recording output error: \(error)")
-            if self.phase == .recording { self.finish() }
-        }
-    }
-
-    func recordingOutputDidFinishRecording(_ recordingOutput: SCRecordingOutput) {
-        DispatchQueue.main.async { self.complete() }
-    }
-}
-
 extension ScreenRecorder: SCStreamDelegate {
     func stream(_ stream: SCStream, didStopWithError error: any Error) {
         DispatchQueue.main.async {
@@ -218,13 +209,93 @@ extension ScreenRecorder: SCStreamDelegate {
             // The user can stop sharing from the system menu; keep what was recorded.
             if self.phase == .recording {
                 self.phase = .stopping
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.complete() }
+                if let writer = self.writer {
+                    writer.finish { DispatchQueue.main.async { self.complete() } }
+                } else {
+                    self.complete()
+                }
             }
         }
     }
 }
 
-/// Receives screen samples and drops them; SCRecordingOutput writes the file.
-private final class NullStreamOutput: NSObject, SCStreamOutput {
-    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {}
+/// Writes the stream's complete frames to an H.264 MP4. Every call runs on `queue`,
+/// the stream's sample queue, except `finish`, which hops onto it.
+private final class VideoFileWriter: NSObject, SCStreamOutput {
+    var onFirstFrame: (() -> Void)?
+    var onError: ((Error) -> Void)?
+
+    private let assetWriter: AVAssetWriter
+    private let input: AVAssetWriterInput
+    private let queue: DispatchQueue
+    private var started = false
+    private var finished = false
+
+    init(url: URL, width: Int, height: Int, queue: DispatchQueue) throws {
+        self.queue = queue
+        assetWriter = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        // H.264 wants even dimensions.
+        let w = max(2, width & ~1), h = max(2, height & ~1)
+        input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: w,
+            AVVideoHeightKey: h,
+        ])
+        input.expectsMediaDataInRealTime = true
+        super.init()
+        guard assetWriter.canAdd(input) else { throw RecorderWriterError.cannotAddInput }
+        assetWriter.add(input)
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, !finished, sampleBuffer.isValid, Self.isCompleteFrame(sampleBuffer) else { return }
+        if !started {
+            guard assetWriter.startWriting() else {
+                finished = true
+                onError?(assetWriter.error ?? RecorderWriterError.cannotStart)
+                return
+            }
+            assetWriter.startSession(atSourceTime: sampleBuffer.presentationTimeStamp)
+            started = true
+            onFirstFrame?()
+        }
+        if input.isReadyForMoreMediaData, !input.append(sampleBuffer) {
+            finished = true
+            onError?(assetWriter.error ?? RecorderWriterError.appendFailed)
+        }
+    }
+
+    /// Closes the file and calls `done` once (on any queue).
+    func finish(_ done: @escaping () -> Void) {
+        queue.async {
+            guard self.started, self.assetWriter.status == .writing else {
+                self.finished = true
+                done()
+                return
+            }
+            self.finished = true
+            self.input.markAsFinished()
+            self.assetWriter.finishWriting { done() }
+        }
+    }
+
+    /// ScreenCaptureKit also sends idle and blank frames; only complete ones carry an image.
+    private static func isCompleteFrame(_ buffer: CMSampleBuffer) -> Bool {
+        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(buffer, createIfNecessary: false)
+                as? [[SCStreamFrameInfo: Any]],
+              let raw = attachments.first?[.status] as? Int,
+              let status = SCFrameStatus(rawValue: raw) else { return false }
+        return status == .complete
+    }
+}
+
+private enum RecorderWriterError: LocalizedError {
+    case cannotAddInput, cannotStart, appendFailed
+    var errorDescription: String? {
+        switch self {
+        case .cannotAddInput: return "the video writer refused its input"
+        case .cannotStart: return "the video writer could not start"
+        case .appendFailed: return "a video frame could not be written"
+        }
+    }
 }

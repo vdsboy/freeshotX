@@ -72,12 +72,23 @@ final class CaptureController: CaptureModule, AreaOverlayDelegate {
                 self.session = s
                 let front = NSWorkspace.shared.frontmostApplication
                 self.previousApp = (front?.processIdentifier == getpid()) ? nil : front
-                NSApp.activate()
+                Self.activateNow()
                 s.show()
             } catch {
                 captureLog("snapshot failed: \(error)")
                 ScreenRecordingPermission.explainFailure(error)
             }
+        }
+    }
+
+    /// Takes focus for the overlay. macOS 15 grants a plain activate() at once; on macOS 14
+    /// it is only a request the frontmost app may ignore, which left the overlay without the
+    /// mouse until a click, so there the old forced call is used.
+    private static func activateNow() {
+        if #available(macOS 15.0, *) {
+            NSApp.activate()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
         }
     }
 
